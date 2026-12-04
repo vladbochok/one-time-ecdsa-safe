@@ -4,6 +4,7 @@ pragma solidity ^0.8.21;
 import {Safe} from "@safe-global/safe-smart-account/contracts/Safe.sol";
 import {SafeL2} from "@safe-global/safe-smart-account/contracts/SafeL2.sol";
 import {CompatibilityFallbackHandler} from "@safe-global/safe-smart-account/contracts/handler/CompatibilityFallbackHandler.sol";
+import {IGuardManager} from "@safe-global/safe-smart-account/contracts/interfaces/IGuardManager.sol";
 import {IModuleManager} from "@safe-global/safe-smart-account/contracts/interfaces/IModuleManager.sol";
 import {IOwnerManager} from "@safe-global/safe-smart-account/contracts/interfaces/IOwnerManager.sol";
 import {ISafe} from "@safe-global/safe-smart-account/contracts/interfaces/ISafe.sol";
@@ -29,11 +30,11 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
 
     function setUp() public override {
         super.setUp();
-        aliceVault = newSigner("alice", 8).vault;
-        bobVault = newSigner("bob", 8).vault;
-        // Odd pool size: the last leaf has no sibling.
-        carolVault = newSigner("carol", 5).vault;
-        safe = createOneTimeSignerSafe(owners(alice(), bob(), carol()), 2);
+        // Odd pool size for Carol: the tree is not perfect.
+        safe = createOneTimeSignerSafe(pools(newPool("alice", 8), newPool("bob", 8), newPool("carol", 5)), 2);
+        aliceVault = vaultOf(safe, newPool("alice", 8));
+        bobVault = vaultOf(safe, newPool("bob", 8));
+        carolVault = vaultOf(safe, newPool("carol", 5));
         vm.deal(address(safe), 1 ether);
     }
 
@@ -166,11 +167,14 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
     }
 
     function test_exec_RevertsWhen_KeySharedByTwoVaults() public {
-        OneTimeSigner memory sharedPool = OneTimeSigner(alice().pool, new OneTimeSignerVault(aliceVault.KEYS_ROOT(), guard));
-        Safe sharedSafe = createOneTimeSignerSafe(addrs(address(aliceVault), address(sharedPool.vault)), 2);
+        // A second pool repeating Alice's first keys: another root, so another vault.
+        KeyPool memory overlapping = newPool("alice", 7);
+        Safe sharedSafe = createOneTimeSignerSafe(pools(alice().pool, overlapping), 2);
+        OneTimeSigner memory first = OneTimeSigner(alice().pool, vaultOf(sharedSafe, alice().pool));
+        OneTimeSigner memory second = OneTimeSigner(overlapping, vaultOf(sharedSafe, overlapping));
         SafeTx memory safeTx = callTx(sharedSafe, recipient, 0, "");
         bytes32 hash = hashOf(sharedSafe, safeTx);
-        SafeSignature[] memory signatures = sigs(signWithKey(alice(), 0, hash), signWithKey(sharedPool, 0, hash));
+        SafeSignature[] memory signatures = sigs(signWithKey(first, 0, hash), signWithKey(second, 0, hash));
 
         vm.expectRevert(bytes("Key already used"));
         exec(sharedSafe, safeTx, signatures);
@@ -250,25 +254,65 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
         execRaw(safe, safeTx, signatures);
     }
 
+    /// @dev A 2-of-2 Safe migrated from two EOAs to Alice's vault for it and `other`, which may stay the second EOA.
+    function createMixedSafe(Account memory second, address other) internal returns (Safe mixedSafe, OneTimeSigner memory signer) {
+        Account[] memory signers = new Account[](2);
+        signers[0] = makeAccount("bootstrap");
+        signers[1] = second;
+        mixedSafe = createSafe(addrs(signers[0].addr, second.addr), 2, false);
+        signer = newSigner(mixedSafe, "alice", 8);
+        migrate(mixedSafe, signers, addrs(address(signer.vault), other));
+    }
+
     function test_exec_RevertsWhen_OwnerIsNotAVault() public {
-        (address eoa, uint256 eoaKey) = makeAddrAndKey("eoa");
-        Safe mixedSafe = createOneTimeSignerSafe(addrs(address(aliceVault), eoa), 2);
+        Account memory eoa = makeAccount("eoa");
+        (Safe mixedSafe, OneTimeSigner memory signer) = createMixedSafe(eoa, eoa.addr);
         SafeTx memory safeTx = callTx(mixedSafe, recipient, 0, "");
         bytes32 hash = hashOf(mixedSafe, safeTx);
-        SafeSignature[] memory signatures = sigs(signWithKey(alice(), 0, hash), signWithEoa(eoa, eoaKey, hash));
+        SafeSignature[] memory signatures = sigs(signWithKey(signer, 0, hash), signWithEoa(eoa.addr, eoa.key, hash));
 
         vm.expectRevert(bytes("Only vault signatures are allowed"));
         exec(mixedSafe, safeTx, signatures);
     }
 
-    function test_exec_RevertsWhen_SafeHasNoGuard() public {
-        Safe unguarded = createSafe(owners(alice(), bob(), carol()), 2, false);
-        SafeTx memory safeTx = callTx(unguarded, recipient, 0, "");
-        bytes32 hash = hashOf(unguarded, safeTx);
-        SafeSignature[] memory signatures = sigs(signWithKey(alice(), 0, hash), signWithKey(bob(), 0, hash));
+    /// @dev Without the vault check, such an owner could declare a new key with every signature and never be stopped.
+    function test_exec_RevertsWhen_ContractOwnerIsNotAVault() public {
+        address approveAll = address(new ApproveAllOwner());
+        (Safe mixedSafe, OneTimeSigner memory signer) = createMixedSafe(makeAccount("second"), approveAll);
+        SafeTx memory safeTx = callTx(mixedSafe, recipient, 0, "");
+        bytes32 hash = hashOf(mixedSafe, safeTx);
+        SafeSignature memory uncheckedKey = SafeSignature(approveAll, abi.encode(makeAddr("any key")), true);
+        SafeSignature[] memory signatures = sigs(signWithKey(signer, 0, hash), uncheckedKey);
 
+        vm.expectRevert(bytes("Only vault signatures are allowed"));
+        exec(mixedSafe, safeTx, signatures);
+    }
+
+    function test_exec_RevertsWhen_VaultBelongsToAnotherSafe() public {
+        // Alice reuses her vault of `safe` as an owner of a second Safe.
+        Account[] memory bootstrap = new Account[](1);
+        bootstrap[0] = makeAccount("bootstrap");
+        Safe otherSafe = createSafe(addrs(bootstrap[0].addr), 1, false);
+        migrate(otherSafe, bootstrap, addrs(address(aliceVault)));
+        SafeTx memory safeTx = callTx(otherSafe, recipient, 0, "");
+        bytes32 hash = hashOf(otherSafe, safeTx);
+
+        vm.expectRevert(bytes("Vault belongs to another Safe"));
+        exec(otherSafe, safeTx, sigs(signWithKey(alice(), 0, hash)));
+    }
+
+    function test_exec_RevertsWhen_GuardRemoved() public {
+        SafeTx memory removeGuard = callTx(safe, address(safe), 0, abi.encodeCall(IGuardManager.setGuard, (address(0))));
+        bytes32 removeHash = hashOf(safe, removeGuard);
+        exec(safe, removeGuard, sigs(signWithKey(alice(), 0, removeHash), signWithKey(bob(), 0, removeHash)));
+        assertEq(readSlot(safe, GUARD_STORAGE_SLOT), address(0));
+
+        // Keys would no longer be burned, so the vaults stop signing.
+        SafeTx memory next = transfer();
+        bytes32 nextHash = hashOf(safe, next);
+        SafeSignature[] memory signatures = sigs(signWithKey(alice(), 1, nextHash), signWithKey(bob(), 1, nextHash));
         vm.expectRevert(bytes("Safe must use the one-time signer guard"));
-        exec(unguarded, safeTx, signatures);
+        exec(safe, next, signatures);
     }
 
     function test_exec_SignsQueuedTransactionsInParallel() public {
@@ -343,7 +387,7 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
     // --- Rotation and migration ---
 
     function test_rotation_ReplacesVaultWithNewPool() public {
-        OneTimeSigner memory newAlice = newSigner("alice-2", 4);
+        OneTimeSigner memory newAlice = newSigner(safe, "alice-2", 4);
         bytes memory swap = abi.encodeCall(
             IOwnerManager.swapOwner, (previousOwner(safe, address(aliceVault)), address(aliceVault), address(newAlice.vault))
         );
@@ -363,26 +407,25 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
     }
 
     function test_migration_MovesExistingSafeToVaults() public {
-        Account[3] memory eoaOwners = [makeAccount("owner0"), makeAccount("owner1"), makeAccount("owner2")];
+        Account[] memory eoaOwners = new Account[](3);
+        eoaOwners[0] = makeAccount("owner0");
+        eoaOwners[1] = makeAccount("owner1");
+        eoaOwners[2] = makeAccount("owner2");
         Safe legacy = createSafe(addrs(eoaOwners[0].addr, eoaOwners[1].addr, eoaOwners[2].addr), 2, false);
-        OneTimeSigner[3] memory vaultOwners = [newSigner("dave", 4), newSigner("erin", 4), newSigner("frank", 4)];
         vm.deal(address(legacy), 2);
         enableModuleBeforeMigration(legacy, eoaOwners);
+        // Each signer publishes a pool root; anyone creates the vaults, bound to this Safe.
+        OneTimeSigner[3] memory vaultOwners = [newSigner(legacy, "dave", 4), newSigner(legacy, "erin", 4), newSigner(legacy, "frank", 4)];
+        address[] memory vaults = addrs(address(vaultOwners[0].vault), address(vaultOwners[1].vault), address(vaultOwners[2].vault));
 
         // The current owners configure the Safe and swap themselves for vaults in one transaction.
-        SafeTx memory migration = SafeTx(
-            address(multiSend),
-            0,
-            abi.encodeCall(MultiSend.multiSend, (migrationBatch(legacy, eoaOwners, vaultOwners))),
-            Enum.Operation.DelegateCall,
-            legacy.nonce()
-        );
-        exec(legacy, migration, signWithEoas(eoaOwners, hashOf(legacy, migration)));
+        migrate(legacy, eoaOwners, vaults);
 
         assertEq(readSlot(legacy, GUARD_STORAGE_SLOT), address(guard));
         assertEq(readSlot(legacy, MODULE_GUARD_STORAGE_SLOT), address(guard));
         assertEq(readSlot(legacy, FALLBACK_HANDLER_STORAGE_SLOT), address(handler));
-        assertEq(legacy.getOwners(), owners(vaultOwners[0], vaultOwners[1], vaultOwners[2]));
+        assertEq(legacy.getOwners(), vaults);
+        assertEq(legacy.getThreshold(), 2);
         assertFalse(legacy.isModuleEnabled(module));
         vm.prank(module);
         vm.expectRevert(bytes("GS104"));
@@ -400,7 +443,7 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
     }
 
     /// @dev A module controlled by an ordinary key, which can move funds without any owner signature.
-    function enableModuleBeforeMigration(Safe legacy, Account[3] memory eoaOwners) internal {
+    function enableModuleBeforeMigration(Safe legacy, Account[] memory eoaOwners) internal {
         SafeTx memory enableTx = enableModuleTx(legacy);
         exec(legacy, enableTx, signWithEoas(eoaOwners, hashOf(legacy, enableTx)));
         vm.prank(module);
@@ -408,24 +451,8 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
         assertEq(recipient.balance, 1);
     }
 
-    function migrationBatch(Safe legacy, Account[3] memory eoaOwners, OneTimeSigner[3] memory vaultOwners)
-        internal
-        view
-        returns (bytes memory batch)
-    {
-        batch = encodeMultiSendTx(Enum.Operation.DelegateCall, address(setupHelper), abi.encodeCall(OneTimeSignerSetup.configure, ()));
-        // `swapOwner` keeps list positions, so each vault precedes the next swap.
-        address prevOwner = SENTINEL_OWNERS;
-        for (uint256 i = 0; i < 3; ++i) {
-            address vault = address(vaultOwners[i].vault);
-            bytes memory swap = abi.encodeCall(IOwnerManager.swapOwner, (prevOwner, eoaOwners[i].addr, vault));
-            batch = bytes.concat(batch, encodeMultiSendTx(Enum.Operation.Call, address(legacy), swap));
-            prevOwner = vault;
-        }
-    }
-
     /// @dev Signs with two of the three EOA owners.
-    function signWithEoas(Account[3] memory eoaOwners, bytes32 hash) internal pure returns (SafeSignature[] memory) {
+    function signWithEoas(Account[] memory eoaOwners, bytes32 hash) internal pure returns (SafeSignature[] memory) {
         return sigs(signWithEoa(eoaOwners[0].addr, eoaOwners[0].key, hash), signWithEoa(eoaOwners[1].addr, eoaOwners[1].key, hash));
     }
 
@@ -463,19 +490,41 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
 
     // --- OneTimeSignerVault ---
 
-    function test_vault_RevertsWhen_DeployedWithoutRootOrGuard() public {
+    function test_createVault_DeploysBoundVaultAtPredictedAddress() public {
+        bytes32 keysRoot = root(newPool("dave", 4));
+        address predicted = guard.vaultAddress(address(safe), keysRoot);
+        assertFalse(guard.isVault(predicted));
+
+        vm.expectEmit(address(guard));
+        emit OneTimeSignerGuard.VaultCreated(address(safe), predicted, keysRoot);
+        OneTimeSignerVault vault = guard.createVault(address(safe), keysRoot);
+
+        assertEq(address(vault), predicted);
+        assertTrue(guard.isVault(predicted));
+        assertEq(vault.SAFE(), address(safe));
+        assertEq(vault.KEYS_ROOT(), keysRoot);
+        assertEq(address(vault.GUARD()), address(guard));
+    }
+
+    function test_createVault_RevertsWhen_VaultExists() public {
         bytes32 keysRoot = aliceVault.KEYS_ROOT();
+        vm.expectRevert();
+        guard.createVault(address(safe), keysRoot);
+    }
+
+    function test_createVault_RevertsWhen_SafeOrRootMissing() public {
+        bytes32 keysRoot = aliceVault.KEYS_ROOT();
+        vm.expectRevert(bytes("Invalid Safe"));
+        guard.createVault(address(0), keysRoot);
         vm.expectRevert(bytes("Invalid keys root"));
-        new OneTimeSignerVault(bytes32(0), guard);
-        vm.expectRevert(bytes("Invalid guard"));
-        new OneTimeSignerVault(keysRoot, OneTimeSignerGuard(address(0)));
+        guard.createVault(address(safe), bytes32(0));
     }
 
     function test_vault_RevertsWhen_NotCalledBySafe() public {
         bytes32 hash = keccak256("0xbaddad");
         bytes memory data = signWithKey(alice(), 0, hash).data;
 
-        vm.expectRevert();
+        vm.expectRevert(bytes("Vault belongs to another Safe"));
         aliceVault.isValidSignature(hash, data);
     }
 
@@ -486,11 +535,18 @@ contract OneTimeSignerTest is OneTimeSignerTestBase {
         KeyPool memory pool = newPool(vm.toString(seed), size);
         address outsider = vm.addr(outsiderKey);
         vm.assume(outsider != pool.keys[index]);
-        OneTimeSignerVault vault = new OneTimeSignerVault(root(pool), guard);
+        OneTimeSignerVault vault = guard.createVault(address(safe), root(pool));
         bytes32[] memory keyProof = proof(pool, index);
 
         assertTrue(vault.isKeyInPool(pool.keys[index], keyProof));
         assertFalse(vault.isKeyInPool(outsider, keyProof));
+    }
+}
+
+/// @dev A contract owner that approves any signature, standing in for any owner that is not a vault.
+contract ApproveAllOwner {
+    function isValidSignature(bytes32, bytes calldata) external pure returns (bytes4) {
+        return 0x1626ba7e;
     }
 }
 
