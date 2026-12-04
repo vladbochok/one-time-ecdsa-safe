@@ -8,12 +8,13 @@ import {SafeMath} from "@safe-global/safe-smart-account/contracts/external/SafeM
 import {IERC165} from "@safe-global/safe-smart-account/contracts/interfaces/IERC165.sol";
 import {ISafe} from "@safe-global/safe-smart-account/contracts/interfaces/ISafe.sol";
 import {Enum} from "@safe-global/safe-smart-account/contracts/libraries/Enum.sol";
+import {OneTimeSignerVault} from "./OneTimeSignerVault.sol";
 
 /**
  * @title OneTimeSignerGuard - Burns every one-time key that signs a Safe transaction.
- * @notice For Safes owned by {OneTimeSignerVault}s. Rejects anything but exactly `threshold` vault signatures, since an extra
- *         signature would expose a key without burning it. As module guard, rejects module transactions, which need no
- *         owner signature at all.
+ * @notice For Safes owned by {OneTimeSignerVault}s, which it creates. Rejects anything but exactly `threshold` signatures from
+ *         those vaults, since an extra signature would expose a key without burning it, and any other contract owner could
+ *         declare a key it never checked. As module guard, rejects module transactions, which need no owner signature at all.
  * @dev Used keys are tracked per caller, so direct calls only burn the caller's own keys. No fallback: fails closed.
  */
 contract OneTimeSignerGuard is BaseTransactionGuard, BaseModuleGuard, SignatureDecoder {
@@ -21,9 +22,28 @@ contract OneTimeSignerGuard is BaseTransactionGuard, BaseModuleGuard, SignatureD
 
     // Safe => one-time key => used
     mapping(address => mapping(address => bool)) public isKeyUsed;
+    // Vault => created by this guard
+    mapping(address => bool) public isVault;
 
+    event VaultCreated(address indexed safe, address indexed vault, bytes32 keysRoot);
     event KeyUsed(address indexed safe, address indexed vault, address indexed key);
     event KeyRevoked(address indexed safe, address indexed key);
+
+    /**
+     * @notice Creates the vault of one signer of `safe`, committing to their pool of one-time keys.
+     * @dev Permissionless: a vault gains power only when the Safe makes it an owner. One vault per Safe and pool.
+     */
+    function createVault(address safe, bytes32 keysRoot) external returns (OneTimeSignerVault vault) {
+        vault = new OneTimeSignerVault{salt: bytes32(0)}(safe, keysRoot);
+        isVault[address(vault)] = true;
+        emit VaultCreated(safe, address(vault), keysRoot);
+    }
+
+    /// @notice Address of the vault that `createVault(safe, keysRoot)` deploys.
+    function vaultAddress(address safe, bytes32 keysRoot) external view returns (address) {
+        bytes32 initCodeHash = keccak256(abi.encodePacked(type(OneTimeSignerVault).creationCode, abi.encode(safe, keysRoot)));
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), bytes32(0), initCodeHash)))));
+    }
 
     function supportsInterface(bytes4 interfaceId) external view virtual override(BaseTransactionGuard, BaseModuleGuard) returns (bool) {
         return interfaceId == type(ITransactionGuard).interfaceId || interfaceId == type(IModuleGuard).interfaceId
@@ -52,7 +72,7 @@ contract OneTimeSignerGuard is BaseTransactionGuard, BaseModuleGuard, SignatureD
         require(signatures.length >= dynamicPartOffset, "Signatures must encode exactly threshold vault signatures");
         for (uint256 i = 0; i < threshold; ++i) {
             (uint8 v, bytes32 r, bytes32 s) = signatureSplit(signatures, i);
-            require(v == 0, "Only vault signatures are allowed");
+            require(v == 0 && isVault[address(uint160(uint256(r)))], "Only vault signatures are allowed");
             require(uint256(s) == dynamicPartOffset, "Signatures must encode exactly threshold vault signatures");
             (uint256 length, address key) = readDynamicPart(signatures, dynamicPartOffset);
             useKey(address(uint160(uint256(r))), key);

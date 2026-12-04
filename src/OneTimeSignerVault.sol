@@ -7,10 +7,12 @@ import {OneTimeSignerGuard} from "./OneTimeSignerGuard.sol";
 
 /**
  * @title OneTimeSignerVault - Safe owner backed by a Merkle-committed pool of one-time ECDSA keys.
- * @notice One vault per human signer. Each key reveals its public key with its single signature, then {OneTimeSignerGuard}
- *         burns it. Immutable: rotate pools by swapping in a new vault.
+ * @notice One vault per human signer and Safe. Each key reveals its public key with its single signature, then
+ *         {OneTimeSignerGuard} burns it. Serves only {SAFE}, so a key burned there can't sign for another Safe. Immutable: rotate
+ *         pools by swapping in a new vault.
  * @dev Signature data: `abi.encode(address key, bytes32 r, bytes32 s, uint8 v, bytes32[] proof)`. `key` comes first because
  *      the guard reads it; `v` is 31/32 for `eth_sign`. Leaves and pair hashing match OpenZeppelin's `StandardMerkleTree`.
+ *      Deployed by {OneTimeSignerGuard-createVault}, which records it as a vault.
  */
 contract OneTimeSignerVault is ISignatureValidator {
     // keccak256("guard_manager.guard.address")
@@ -18,18 +20,21 @@ contract OneTimeSignerVault is ISignatureValidator {
     // secp256k1n / 2
     uint256 internal constant SECP256K1N_HALF = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
 
+    address public immutable SAFE;
     bytes32 public immutable KEYS_ROOT;
     OneTimeSignerGuard public immutable GUARD;
 
-    constructor(bytes32 keysRoot, OneTimeSignerGuard guard) {
+    constructor(address safe, bytes32 keysRoot) {
+        require(safe != address(0), "Invalid Safe");
         require(keysRoot != bytes32(0), "Invalid keys root");
-        require(address(guard) != address(0), "Invalid guard");
+        SAFE = safe;
         KEYS_ROOT = keysRoot;
-        GUARD = guard;
+        GUARD = OneTimeSignerGuard(msg.sender);
     }
 
-    /// @dev Reverts on invalid signatures, and for Safes without {GUARD}, which would not burn keys.
+    /// @dev Reverts on invalid signatures, for any caller but {SAFE}, and if {SAFE} dropped {GUARD}, which burns keys.
     function isValidSignature(bytes32 _hash, bytes memory _signature) external view override returns (bytes4) {
+        require(msg.sender == SAFE, "Vault belongs to another Safe");
         ISafe safe = ISafe(payable(msg.sender));
         address safeGuard = abi.decode(safe.getStorageAt(uint256(GUARD_STORAGE_SLOT), 1), (address));
         require(safeGuard == address(GUARD), "Safe must use the one-time signer guard");

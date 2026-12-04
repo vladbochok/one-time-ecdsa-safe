@@ -12,12 +12,14 @@ import {OneTimeSignerFallbackHandler} from "../../src/OneTimeSignerFallbackHandl
 import {OneTimeSignerGuard} from "../../src/OneTimeSignerGuard.sol";
 import {OneTimeSignerSetup} from "../../src/OneTimeSignerSetup.sol";
 import {OneTimeSignerVault} from "../../src/OneTimeSignerVault.sol";
+import {KeyTree} from "../../script/utils/KeyTree.sol";
+import {Migration} from "../../script/utils/Migration.sol";
 
 /// @dev One-time keys and the Merkle tree over their addresses.
 struct KeyPool {
     uint256[] privateKeys;
     address[] keys;
-    bytes32[][] layers;
+    KeyTree.Tree tree;
 }
 
 /// @dev One human signer: their key pool and the vault that is the Safe owner.
@@ -82,59 +84,30 @@ abstract contract OneTimeSignerTestBase is Test {
     function newPool(string memory seed, uint256 size) internal pure returns (KeyPool memory pool) {
         pool.privateKeys = new uint256[](size);
         pool.keys = new address[](size);
-        bytes32[] memory leaves = new bytes32[](size);
         for (uint256 i = 0; i < size; ++i) {
             pool.privateKeys[i] = (uint256(keccak256(abi.encode(seed, i))) % (SECP256K1_N - 1)) + 1;
             pool.keys[i] = vm.addr(pool.privateKeys[i]);
-            leaves[i] = hashLeaf(pool.keys[i]);
         }
-
-        uint256 depth = 1;
-        for (uint256 width = size; width > 1; width = (width + 1) / 2) {
-            ++depth;
-        }
-        pool.layers = new bytes32[][](depth);
-        pool.layers[0] = leaves;
-        for (uint256 d = 1; d < depth; ++d) {
-            bytes32[] memory below = pool.layers[d - 1];
-            bytes32[] memory layer = new bytes32[]((below.length + 1) / 2);
-            for (uint256 i = 0; i < below.length; i += 2) {
-                // An odd node is promoted to the next layer unchanged.
-                layer[i / 2] = i + 1 < below.length ? hashPair(below[i], below[i + 1]) : below[i];
-            }
-            pool.layers[d] = layer;
-        }
-    }
-
-    /// @dev Leaf encoding of OpenZeppelin's `StandardMerkleTree` for `["address"]` leaves.
-    function hashLeaf(address key) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(key))));
-    }
-
-    function hashPair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
-        return a < b ? keccak256(abi.encodePacked(a, b)) : keccak256(abi.encodePacked(b, a));
+        pool.tree = KeyTree.build(pool.keys);
     }
 
     function root(KeyPool memory pool) internal pure returns (bytes32) {
-        return pool.layers[pool.layers.length - 1][0];
+        return KeyTree.root(pool.tree);
     }
 
-    function proof(KeyPool memory pool, uint256 index) internal pure returns (bytes32[] memory keyProof) {
-        keyProof = new bytes32[](pool.layers.length - 1);
-        uint256 length = 0;
-        for (uint256 d = 0; d + 1 < pool.layers.length; ++d) {
-            uint256 sibling = index ^ 1;
-            if (sibling < pool.layers[d].length) keyProof[length++] = pool.layers[d][sibling];
-            index >>= 1;
-        }
-        assembly ("memory-safe") {
-            mstore(keyProof, length)
-        }
+    function proof(KeyPool memory pool, uint256 index) internal pure returns (bytes32[] memory) {
+        return KeyTree.proof(pool.tree, index);
     }
 
-    function newSigner(string memory seed, uint256 size) internal returns (OneTimeSigner memory signer) {
+    /// @dev A new pool and its vault for `safe`.
+    function newSigner(Safe safe, string memory seed, uint256 size) internal returns (OneTimeSigner memory signer) {
         signer.pool = newPool(seed, size);
-        signer.vault = new OneTimeSignerVault(root(signer.pool), guard);
+        signer.vault = guard.createVault(address(safe), root(signer.pool));
+    }
+
+    /// @dev The vault of `pool` for `safe`, created or not.
+    function vaultOf(Safe safe, KeyPool memory pool) internal view returns (OneTimeSignerVault) {
+        return OneTimeSignerVault(guard.vaultAddress(address(safe), root(pool)));
     }
 
     // --- Signatures ---
@@ -250,8 +223,46 @@ abstract contract OneTimeSignerTestBase is Test {
         return Safe(payable(address(factory.createProxyWithNonce(address(singleton), initializer, saltNonce++))));
     }
 
-    function createOneTimeSignerSafe(address[] memory safeOwners, uint256 threshold) internal returns (Safe) {
-        return createSafe(safeOwners, threshold, true);
+    /// @dev Creates a Safe owned by fresh EOAs, then moves it to one vault per pool, the way an existing Safe migrates.
+    function createOneTimeSignerSafe(KeyPool[] memory signerPools, uint256 threshold) internal returns (Safe safe) {
+        Account[] memory bootstrap = new Account[](signerPools.length);
+        address[] memory eoas = new address[](signerPools.length);
+        for (uint256 i = 0; i < signerPools.length; ++i) {
+            bootstrap[i] = makeAccount(string.concat("bootstrap-", vm.toString(saltNonce), "-", vm.toString(i)));
+            eoas[i] = bootstrap[i].addr;
+        }
+        safe = createSafe(eoas, threshold, false);
+        address[] memory vaults = new address[](signerPools.length);
+        for (uint256 i = 0; i < signerPools.length; ++i) {
+            vaults[i] = address(guard.createVault(address(safe), root(signerPools[i])));
+        }
+        migrate(safe, bootstrap, vaults);
+    }
+
+    /// @dev Runs the migration transaction of {Migration}, signed by the first `threshold` of `signers`, which own `safe`.
+    function migrate(Safe safe, Account[] memory signers, address[] memory newOwners) internal {
+        bytes memory batch = Migration.transactions(address(safe), address(0), setupHelper, safe.getOwners(), newOwners);
+        SafeTx memory migration =
+            SafeTx(address(multiSend), 0, abi.encodeCall(MultiSend.multiSend, (batch)), Enum.Operation.DelegateCall, safe.nonce());
+        bytes32 hash = hashOf(safe, migration);
+        SafeSignature[] memory signatures = new SafeSignature[](safe.getThreshold());
+        for (uint256 i = 0; i < signatures.length; ++i) {
+            signatures[i] = signWithEoa(signers[i].addr, signers[i].key, hash);
+        }
+        exec(safe, migration, signatures);
+    }
+
+    function pools(KeyPool memory a, KeyPool memory b) internal pure returns (KeyPool[] memory list) {
+        list = new KeyPool[](2);
+        list[0] = a;
+        list[1] = b;
+    }
+
+    function pools(KeyPool memory a, KeyPool memory b, KeyPool memory c) internal pure returns (KeyPool[] memory list) {
+        list = new KeyPool[](3);
+        list[0] = a;
+        list[1] = b;
+        list[2] = c;
     }
 
     function callTx(Safe safe, address to, uint256 value, bytes memory data) internal view returns (SafeTx memory) {
@@ -277,10 +288,6 @@ abstract contract OneTimeSignerTestBase is Test {
 
     function readSlot(Safe safe, uint256 slot) internal view returns (address) {
         return abi.decode(safe.getStorageAt(slot, 1), (address));
-    }
-
-    function encodeMultiSendTx(Enum.Operation operation, address to, bytes memory data) internal pure returns (bytes memory) {
-        return abi.encodePacked(uint8(operation), to, uint256(0), data.length, data);
     }
 
     function encodeCheckTransaction(SafeTx memory safeTx, bytes memory signatures, address msgSender) internal pure returns (bytes memory) {
